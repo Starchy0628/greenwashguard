@@ -1,0 +1,452 @@
+"""
+PDF 解析服务 — 提取年报文本内容
+
+支持:
+- 直接文本提取（PyPDF2 / pdfplumber）
+- 表格提取并转自然语言描述（方案 A）
+- MD&A 章节定位
+- 关键环境指标提取（方案 D）
+- 降级处理：无法解析时返回错误提示
+"""
+import io
+import re
+from typing import Tuple, Optional, List, Dict, Any
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ParsedReport:
+    """解析后的报告内容"""
+    full_text: str = ""
+    mda_text: str = ""  # 管理层讨论与分析章节
+    table_sentences: List[str] = field(default_factory=list)  # 表格转自然语言的句子
+    key_indicators: List[Dict[str, Any]] = field(default_factory=list)  # 关键环境指标
+    report_type: str = "MD&A"  # 年报
+    company_name: str = ""
+
+
+def extract_text_from_pdf(file_bytes: bytes, filename: str = "") -> Tuple[str, Optional[str]]:
+    """
+    从 PDF 字节流中提取文本
+    
+    Returns:
+        (text, error_message) — 成功时 error_message 为 None
+    """
+    text = ""
+    errors = []
+
+    try:
+        import fitz
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        pages = []
+        for page in doc:
+            page_text = page.get_text("text")
+            if page_text:
+                pages.append(page_text)
+        doc.close()
+        if pages:
+            text = "\n\n".join(pages)
+            if len(text.strip()) > 200:
+                return text, None
+    except ImportError:
+        pass
+    except Exception as e:
+        errors.append(f"PyMuPDF: {e}")
+
+    try:
+        from PyPDF2 import PdfReader
+        reader = PdfReader(io.BytesIO(file_bytes))
+        pages = []
+        for page in reader.pages:
+            page_text = page.extract_text()
+            if page_text:
+                pages.append(page_text)
+        if pages:
+            text = "\n\n".join(pages)
+            if len(text.strip()) > 200:
+                return text, None
+    except Exception as e:
+        errors.append(f"PyPDF2: {e}")
+
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            pages = []
+            for page in pdf.pages:
+                page_text = page.extract_text()
+                if page_text:
+                    pages.append(page_text)
+            if pages:
+                text = "\n\n".join(pages)
+                if len(text.strip()) > 200:
+                    return text, None
+    except Exception as e:
+        errors.append(f"pdfplumber: {e}")
+
+    try:
+        raw = file_bytes.decode('utf-8', errors='ignore')
+        matches = re.findall(r'\(([^)]+)\)', raw)
+        if matches:
+            text = " ".join(m for m in matches if len(m) > 5)
+            if len(text.strip()) > 200:
+                return text, None
+    except Exception as e:
+        errors.append(f"raw: {e}")
+
+    if text.strip():
+        return text, None
+
+    error_detail = "; ".join(errors) if errors else "无法解析PDF文件内容"
+    return "", f"PDF解析失败：{error_detail}。请确认文件是否为文本型PDF（非扫描图片），或尝试使用其他格式。"
+
+
+def infer_report_type(text: str, filename: str = "") -> str:
+    """推断报告类型（仅年报）"""
+    return "MD&A"
+
+
+def infer_company_from_text(text: str, filename: str = "") -> Optional[str]:
+    """尝试从文本中推断企业名称"""
+    # 常见模式：XXX股份有限公司 / XXX有限公司
+    patterns = [
+        r"([\u4e00-\u9fff]{2,8}(?:股份有限公司|有限责任公司|有限公司|集团))",
+        r"公司名称[：:]\s*([\u4e00-\u9fff]{2,20}(?:股份有限公司|有限责任公司|有限公司|集团))",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text[:2000])
+        if match:
+            return match.group(1)
+    return None
+
+
+# ============================================================
+#  表格提取与转换（方案 A：表格转自然语言句子）
+# ============================================================
+
+def extract_tables_from_pdf(file_bytes: bytes) -> List[List[List[str]]]:
+    """
+    使用 pdfplumber 提取 PDF 中的所有表格
+
+    Returns:
+        List[表格]，每个表格是 List[行]，每行是 List[单元格]
+    """
+    tables = []
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            for page in pdf.pages:
+                page_tables = page.extract_tables()
+                if page_tables:
+                    for t in page_tables:
+                        # 过滤过小的表格（至少2行2列）
+                        if len(t) >= 2 and len(t[0]) >= 2:
+                            tables.append(t)
+    except Exception:
+        pass
+    return tables
+
+
+def tables_to_sentences(tables: List[List[List[str]]]) -> List[str]:
+    """
+    将表格转换为自然语言句子（方案 A）
+
+    转换规则:
+    - 第一行视为表头
+    - 每一行数据生成一句："<行标题>：<列1名称>为<值>，<列2名称>为<值>，..."
+    - 过滤明显无关的表格（不含环境/能源/排放等关键词）
+    """
+    sentences = []
+    env_keywords = [
+        "环保", "环境", "排放", "碳", "能耗", "能源", "节能", "污染",
+        "废水", "废气", "固废", "减排", "绿色", "生态", "可持续",
+        "ESG", "社会责任", "投入", "治理", "修复",
+    ]
+
+    for table in tables:
+        if len(table) < 2:
+            continue
+
+        headers = [str(h).strip() if h else "" for h in table[0]]
+        # 判断表格是否与环境相关
+        header_text = "".join(headers)
+        first_col_text = "".join([str(row[0]).strip() if row and row[0] else "" for row in table[1:6]])
+        table_preview = header_text + first_col_text
+
+        is_env_related = any(kw in table_preview for kw in env_keywords)
+        if not is_env_related:
+            continue
+
+        # 逐行转句子
+        for row in table[1:]:
+            if not row or len(row) < 2:
+                continue
+
+            row_label = str(row[0]).strip() if row[0] else ""
+            if not row_label or len(row_label) > 30:
+                continue
+
+            parts = []
+            for i in range(1, min(len(row), len(headers))):
+                value = str(row[i]).strip() if row[i] else ""
+                if not value or value in ["-", "/", "—", ""]:
+                    continue
+                col_name = headers[i] if i < len(headers) else f"指标{i}"
+                if col_name:
+                    parts.append(f"{col_name}为{value}")
+                else:
+                    parts.append(f"为{value}")
+
+            if parts:
+                sentence = f"{row_label}：{''.join(parts)}。"
+                if 10 < len(sentence) < 300:
+                    sentences.append(sentence)
+
+    return sentences
+
+
+# ============================================================
+#  章节定位
+# ============================================================
+
+def extract_mda_section(text: str) -> str:
+    """
+    从年报全文中提取管理层讨论与分析（MD&A）章节
+
+    常见标题模式：
+    - 管理层讨论与分析
+    - 经营情况讨论与分析
+    - 第四节 经营情况讨论与分析
+    - 第三节 管理层讨论与分析
+    """
+    start_patterns = [
+        r"(?:第[一二三四五六七八九十]+节\s*)?管理层讨论与分析",
+        r"(?:第[一二三四五六七八九十]+节\s*)?经营情况讨论与分析",
+        r"(?:第[一二三四五六七八九十]+节\s*)?董事会报告\s*[\n\r]",
+        r"Management's Discussion and Analysis",
+        r"MD&A",
+        r"经营情况\s*讨论\s*与\s*分析",
+        r"管理层\s*讨论\s*与\s*分析",
+    ]
+
+    end_patterns = [
+        r"(?:第[一二三四五六七八九十]+节\s*)?公司治理\s",
+        r"(?:第[一二三四五六七八九十]+节\s*)?重要事项\s",
+        r"(?:第[一二三四五六七八九十]+节\s*)?股份变动",
+        r"(?:第[一二三四五六七八九十]+节\s*)?财务报告\s",
+        r"(?:第[一二三四五六七八九十]+节\s*)?审计报告\s",
+        r"(?:第[一二三四五六七八九十]+节\s*)?内部控制",
+        r"(?:第[一二三四五六七八九十]+节\s*)?股东情况",
+        r"(?:第[一二三四五六七八九十]+节\s*)?优先股",
+        r"(?:第[一二三四五六七八九十]+节\s*)?董事、监事",
+        r"(?:第[一二三四五六七八九十]+节\s*)?公司债券",
+        r"第十节\s*财务报告",
+        r"第十一节\s*",
+    ]
+
+    start_pos = -1
+    for pat in start_patterns:
+        m = re.search(pat, text[:150000])
+        if m:
+            start_pos = m.start()
+            break
+
+    if start_pos < 0:
+        alt_m = re.search(r"(讨论与分析|经营情况)", text[:150000])
+        if alt_m:
+            start_pos = max(0, alt_m.start() - 20)
+        else:
+            return ""
+
+    search_end = min(start_pos + 200000, len(text))
+    end_pos = len(text)
+    for pat in end_patterns:
+        for m in re.finditer(pat, text[start_pos:search_end]):
+            pos = start_pos + m.start()
+            if pos > start_pos + 1000 and pos < end_pos:
+                end_pos = pos
+                break
+
+    section = text[start_pos:end_pos].strip()
+    if len(section) < 500:
+        env_section = _extract_env_section(text)
+        if env_section:
+            return env_section
+    return section if len(section) > 200 else ""
+
+
+def _extract_env_section(text: str) -> str:
+    """当无法定位MD&A章节时，尝试提取环境/社会责任相关章节或全文中含环保关键词的段落"""
+    env_start_patterns = [
+        r"(?:第[一二三四五六七八九十]+节\s*)?环境和社会责任",
+        r"(?:第[一二三四五六七八九十]+节\s*)?社会责任",
+        r"(?:第[一二三四五六七八九十]+节\s*)?环境保护",
+        r"(?:第[一二三四五六七八九十]+节\s*)?环境信息",
+        r"(?:第[一二三四五六七八九十]+节\s*)?绿色发展",
+        r"环境\s*保护\s*情况",
+        r"环保\s*工作\s*情况",
+        r"环境\s*责任",
+        r"ESG\s*情况",
+        r"可持续\s*发展",
+    ]
+    end_patterns = [
+        r"(?:第[一二三四五六七八九十]+节\s*)?[一二三四五六七八九十]+、",
+        r"(?:第[一二三四五六七八九十]+节\s*)?公司治理",
+        r"(?:第[一二三四五六七八九十]+节\s*)?重要事项",
+        r"(?:第[一二三四五六七八九十]+节\s*)?股份变动",
+        r"(?:第[一二三四五六七八九十]+节\s*)?财务报告",
+    ]
+
+    best_section = ""
+    for pat in env_start_patterns:
+        m = re.search(pat, text)
+        if m:
+            start = m.start()
+            search_end = min(start + 50000, len(text))
+            end = len(text)
+            for epat in end_patterns:
+                em = re.search(epat, text[start:search_end])
+                if em:
+                    epos = start + em.start()
+                    if epos > start + 300 and epos < end:
+                        end = epos
+                        break
+            section = text[start:end].strip()
+            if len(section) > len(best_section):
+                best_section = section
+
+    return best_section if len(best_section) > 200 else ""
+
+
+# ============================================================
+#  关键环境指标提取（方案 D）
+# ============================================================
+
+def extract_key_env_indicators(text: str, table_sentences: List[str] = None) -> List[Dict[str, Any]]:
+    """
+    从文本和表格句子中提取关键环境指标（方案 D）
+
+    返回结构化的指标列表：
+    [
+        {"name": "碳排放强度", "value": "0.52", "unit": "吨/万元", "year": "2024", "change": "-8.3%"},
+        ...
+    ]
+    """
+    indicators = []
+    all_text = text
+    if table_sentences:
+        all_text += "\n" + "\n".join(table_sentences)
+
+    # 定义要提取的关键指标及其匹配模式
+    indicator_patterns = [
+        # 碳排放类
+        (r"碳排放强度[：:为是]?\s*([\d.]+)\s*(吨[/／]万元|t[/／]万元|吨 CO2[/／]万元|%)?", "碳排放强度"),
+        (r"二氧化碳排放量[：:为是]?\s*([\d.]+)\s*(万吨|吨|吨 CO2)?", "二氧化碳排放量"),
+        (r"碳排放量[：:为是]?\s*([\d.]+)\s*(万吨|吨)?", "碳排放量"),
+        (r"温室气体排放总量[：:为是]?\s*([\d.]+)\s*(万吨|吨)?", "温室气体排放总量"),
+
+        # 能耗类
+        (r"综合能耗[：:为是]?\s*([\d.]+)\s*(万吨标准煤|吨标准煤|万 kWh|kWh|万千瓦时)?", "综合能耗"),
+        (r"单位产值能耗[：:为是]?\s*([\d.]+)\s*(吨标准煤[/／]万元|千瓦时[/／]万元)?", "单位产值能耗"),
+        (r"能源消耗总量[：:为是]?\s*([\d.]+)\s*(万吨标准煤|吨标准煤)?", "能源消耗总量"),
+        (r"清洁能源占比[：:为是]?\s*([\d.]+)\s*%?", "清洁能源使用比例"),
+        (r"可再生能源占比[：:为是]?\s*([\d.]+)\s*%?", "可再生能源比例"),
+
+        # 排放物类
+        (r"二氧化硫排放量[：:为是]?\s*([\d.]+)\s*(万吨|吨)?", "二氧化硫排放量"),
+        (r"氮氧化物排放量[：:为是]?\s*([\d.]+)\s*(万吨|吨)?", "氮氧化物排放量"),
+        (r"废水排放量[：:为是]?\s*([\d.]+)\s*(万吨|吨)?", "废水排放量"),
+        (r"化学需氧量[：:为是]?\s*([\d.]+)\s*(万吨|吨)?", "化学需氧量(COD)"),
+
+        # 环保投入类
+        (r"环保投入[：:为是]?\s*([\d.]+)\s*(万元|亿元|万)?", "环保投入"),
+        (r"环保投资[：:为是]?\s*([\d.]+)\s*(万元|亿元|万)?", "环保投资"),
+        (r"环境治理投入[：:为是]?\s*([\d.]+)\s*(万元|亿元|万)?", "环境治理投入"),
+
+        # 其他
+        (r"绿色专利数量[：:为是]?\s*(\d+)\s*(项|个)?", "绿色专利数量"),
+        (r"绿色工厂[：:为是]?\s*(\d+)\s*(家|个|座)?", "绿色工厂数量"),
+    ]
+
+    seen = set()
+    for pattern, name in indicator_patterns:
+        match = re.search(pattern, all_text)
+        if match and name not in seen:
+            value = match.group(1)
+            unit = match.group(2) if match.lastindex and match.lastindex >= 2 else ""
+            indicators.append({
+                "name": name,
+                "value": value,
+                "unit": unit or "",
+            })
+            seen.add(name)
+
+    return indicators
+
+
+# ============================================================
+#  完整解析入口
+# ============================================================
+
+def parse_report_full(file_bytes: bytes, filename: str = "") -> ParsedReport:
+    """
+    完整解析 PDF 报告
+
+    Returns:
+        ParsedReport 对象，包含全文、MD&A、表格句子、关键指标
+    """
+    result = ParsedReport()
+
+    # 1. 提取全文
+    text, error = extract_text_from_pdf(file_bytes, filename)
+    if error or not text:
+        return result
+
+    result.full_text = text
+
+    # 2. 判断报告类型
+    result.report_type = infer_report_type(text, filename)
+
+    # 3. 推断企业名称
+    result.company_name = infer_company_from_text(text, filename) or ""
+
+    # 4. 提取 MD&A 章节
+    result.mda_text = extract_mda_section(text)
+
+    # 5. 提取表格并转句子
+    try:
+        tables = extract_tables_from_pdf(file_bytes)
+        result.table_sentences = tables_to_sentences(tables)
+    except Exception:
+        result.table_sentences = []
+
+    # 6. 提取关键环境指标
+    try:
+        result.key_indicators = extract_key_env_indicators(text, result.table_sentences)
+    except Exception:
+        result.key_indicators = []
+
+    return result
+
+
+def get_analysis_text(parsed: ParsedReport) -> str:
+    """
+    获取用于分析的文本（MD&A 章节 + 表格句子 + 环境章节）
+
+    优先顺序：
+    1. 年报的 MD&A 章节（如有）
+    2. 环境/社会责任专门章节（如有）
+    3. 全文
+    再加上表格转成的自然语言句子
+    """
+    parts = []
+
+    if parsed.mda_text and len(parsed.mda_text) > 500:
+        parts.append(parsed.mda_text)
+
+    if not parts:
+        parts.append(parsed.full_text)
+
+    if parsed.table_sentences:
+        parts.append("\n".join(parsed.table_sentences))
+
+    return "\n\n".join(parts)
